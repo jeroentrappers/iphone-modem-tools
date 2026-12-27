@@ -1,0 +1,4 @@
+#!/bin/sh
+# bbkeep - keep-alive as iOS while the AP is awake (re/BASEBAND.md §5i/§5j): one long-lived BSP client sending
+# 0xE002 power capping every 2 s and 0xE00F "AP awake" every 30 s. usage: bbkeep &   (stop: kill it)
+exec /tmp/bbact keep

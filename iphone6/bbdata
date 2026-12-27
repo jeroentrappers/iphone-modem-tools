@@ -1,0 +1,55 @@
+#!/bin/sh
+# bbdata - data call over the modem's QMAP interface, after bbnet (registered radio). IPv6 is disabled on
+# the wwan interfaces before they come up: raw frames that are not QMAP (e.g. IPv6 RS/DAD in raw-IP mode)
+# must never reach interface 4 (re/BASEBAND.md §5g). Starts the call as iOS does (bbact replay of
+# /tmp/wds-call.txt: bind SIO port 0, IPv4, start network), then qmimux0 = QMAP mux 1 (= port 0 / pdp_ip0).
+# usage: bbdata            prints reset_det/rx_errors, the address, and pings 1.1.1.1
+W=/sys/class/net/wwan0
+st() { echo "== $1: reset_det=$(/tmp/gpio g 126 | awk '{print $4}') rx_errors=$(cat $W/statistics/rx_errors) rx=$(cat $W/statistics/rx_packets) tx=$(cat $W/statistics/tx_packets)"; }
+# uplink packets need Apple's IP metadata trailer (qmi_wwan apple_trailer, §5h)
+P=/sys/module/qmi_wwan/parameters/apple_trailer
+[ -w $P ] && echo Y > $P || echo "warning: qmi_wwan without apple_trailer, uplink will be dropped"
+for k in all default wwan0; do echo 1 > /proc/sys/net/ipv6/conf/$k/disable_ipv6; done
+ip link set wwan0 down
+# the modem aggregates several QMAP packets per bulk-IN transfer: 1500-byte rx URBs overflow (-EOVERFLOW,
+# rx_errors, TCP crawls at ~1.4 Mbit/s). The MTU sets usbnet's rx_urb_size; a multiple of 512 is refused.
+ip link set wwan0 mtu 16383
+echo Y > $W/qmi/raw_ip
+[ -e /sys/class/net/qmimux0 ] || echo 1 > $W/qmi/add_mux
+[ -e /proc/sys/net/ipv6/conf/qmimux0 ] && echo 1 > /proc/sys/net/ipv6/conf/qmimux0/disable_ipv6
+st configured
+# the call, as iOS sets up its data channel (BASEBAND.md §5k): CTL Set Data Format (raw IP), QoS + WDS bind to
+# SIO port 0, event reports, BSP 0xD000/0xD005, start network (the carrier's APN), then Current Settings on the
+# same client. Default file: /tmp/wds-call-ios.txt (from the iOS capture), fallback /tmp/wds-call.txt.
+CALL=${CALL:-/tmp/wds-call-ios.txt}; [ -f $CALL ] || CALL=/tmp/wds-call.txt
+/tmp/bbact -k replay $CALL > /tmp/wds-call.log 2>&1
+grep -B2 -E 'result: status 1' /tmp/wds-call.log | grep -E 'replay [0-9]|result' | sed 's/^/  /'
+# IPv4 from the Current Settings reply (TLV 0x1E, little endian) or, if the file has no 0x002D, via qmicli
+ip4() { # bytes of a 7-byte IPv4 TLV dump line "bbact:   0000: TT 04 00 b0 b1 b2 b3" (little endian) -> a.b.c.d
+	set -- $(grep -A1 'tlv (7 bytes)' /tmp/wds-call.log | grep -m1 "0000: $1 04 00")
+	[ -n "$9" ] && printf '%d.%d.%d.%d' 0x$9 0x$8 0x$7 0x$6
+}
+IP=$(ip4 1e); DNS=$(ip4 15)
+CID=$(sed -n 's/.*service 0x01 -> client \([0-9]*\).*/\1/p' /tmp/wds-call.log | head -1)
+if [ -z "$IP" ]; then
+	for i in $(seq 1 15); do # the call can take several seconds to come up
+		S=$(qmicli -d /dev/cdc-wdm0 --client-cid=$CID --client-no-release-cid --wds-get-current-settings 2>/dev/null)
+		IP=$(echo "$S" | sed -n "s/.*IPv4 address: //p"); DNS=$(echo "$S" | sed -n "s/.*IPv4 primary DNS: //p")
+		[ -n "$IP" ] && break
+		sleep 2
+	done
+fi
+echo "call: WDS client $CID, IPv4 $IP, DNS $DNS"
+[ -n "$IP" ] || exit 1
+printf 'nameserver %s\n' $DNS > /etc/resolv.conf
+st call-up
+# tell the modem the AP is awake (BSP 0xE00F Send AP Status, TLV 0x10 = 1; iOS sends it on screen on, 0 on lock)
+printf 'e2 e00f 10010001\n' > /tmp/ap-awake.txt
+/tmp/bbact replay /tmp/ap-awake.txt 2>&1 | grep -E 'result: status 1' && echo "AP status not accepted"
+ip link set wwan0 up
+ip link set qmimux0 up
+ip addr flush dev qmimux0; ip addr add $IP/32 dev qmimux0
+ip route del default 2>/dev/null; ip route add default dev qmimux0
+st links-up
+ping -c 3 -W 3 1.1.1.1 | tail -2
+st pinged

@@ -1,0 +1,3 @@
+out/
+# per-device data from host/bbcollect (IMEI, RF calibration, tickets): never commit
+var/

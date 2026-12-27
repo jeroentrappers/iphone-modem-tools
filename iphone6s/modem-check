@@ -1,0 +1,92 @@
+#!/bin/sh
+# modem-check: iPhone 6s Mav13 bring-up, one DFU boot.
+#   stage 1: pwrctrl power sequence, apcie port 2 link, 17cb:0300 on bus 3
+#   stage 2: mhi_pci_generic apple-mav13 (BHI SBL1), Sahara/Maverick from userspace (bbload -m)
+# If no 17cb:0300 shows up, retries once with bb_ldo raised (pwrctrl use_ldo=1, rebind).
+# Log: /run/modem-check.txt (also served on :8080 by hardware-check's httpd if running).
+# Never sends SMS or places calls. Read-only on storage.
+L=/run/modem-check.txt
+FW=/data/baseband/Baseband/Mav13
+[ -z "$MC_INNER" ] && { MC_INNER=1 exec sh -c "\"$0\" 2>&1 | tee -a $L" "$0"; }
+log() { echo "[$(cut -d' ' -f1 /proc/uptime)] $*"; }
+mountpoint -q /sys/kernel/debug || mount -t debugfs none /sys/kernel/debug 2>/dev/null
+
+snap() {
+	log "--- $1"
+	dmesg | grep -i -E "baseband|pwrctrl|pci 0*3:|0000:03|mhi|wwan|17cb|apple-pcie|pcie.*port 2|link" | tail -60
+	for d in /sys/bus/pci/devices/*; do
+		echo "pci $(basename $d) $(cat $d/vendor):$(cat $d/device) class $(cat $d/class) driver $(basename $(readlink $d/driver 2>/dev/null) 2>/dev/null)"
+	done
+	ls /sys/bus/mhi/devices 2>/dev/null | tr '\n' ' '; echo
+	for c in /sys/bus/mhi/devices/mhi?; do
+		[ -d $c ] || continue
+		echo "$c: serial $(cat $c/serial_number 2>/dev/null) oem_pk_hash:"; cat $c/oem_pk_hash 2>/dev/null | head -3
+	done
+	for f in /sys/kernel/debug/mhi/*/states /sys/kernel/debug/mhi/*/events /sys/kernel/debug/mhi/*/regdump; do
+		[ -r $f ] && { echo "== $f"; cat $f; }
+	done
+	ls -l /dev/wwan* 2>/dev/null
+	cat /sys/kernel/debug/gpio 2>/dev/null | grep -i -E "bb-|radio|reset|coredump|ldo|gpio-(72|121|140|147|162) " | head -20
+}
+
+have_modem() { grep -q 0x17cb /sys/bus/pci/devices/*/vendor 2>/dev/null; }
+
+log "modem-check start, $(uname -r)"
+for i in $(seq 1 30); do have_modem && break; sleep 1; done
+snap "after boot"
+
+if ! have_modem; then
+	log "no 17cb:0300: retry with bb_ldo high"
+	P=$(ls -d /sys/bus/platform/drivers/*apple*baseband* 2>/dev/null | head -1)
+	echo 1 > /sys/module/pci_pwrctrl_apple_baseband/parameters/use_ldo 2>/dev/null || log "no use_ldo param"
+	if [ -n "$P" ]; then
+		for dev in $P/*; do
+			n=$(basename $dev)
+			case $n in *modem*) ;; *) continue ;; esac	# device links only (not module/bind/uevent)
+			log "rebind $n"
+			echo $n > $P/unbind; sleep 2; echo $n > $P/bind
+		done
+	else
+		log "pwrctrl driver dir not found:"; ls /sys/bus/platform/drivers | grep -i -E "pwr|base"
+	fi
+	echo 1 > /sys/bus/pci/rescan
+	for i in $(seq 1 20); do have_modem && break; sleep 1; done
+	snap "after bb_ldo retry"
+fi
+
+mhiregs() {	# the modem's MHI view (BAR0), its MSI capability, and the host's MSI counts
+	local d=$(grep -l 0x17cb /sys/bus/pci/devices/*/vendor | head -1); d=${d%/vendor}
+	[ -n "$d" ] || return
+	local b=$(( $(head -1 $d/resource | cut -d' ' -f1) )) bo
+	bo=$(devmem $((b + 0x28)) 32)
+	log "MHI: MHICTRL $(devmem $((b + 0x38)) 32) MHISTATUS $(devmem $((b + 0x48)) 32) EXECENV $(devmem $((b + bo + 0x28)) 32) BHI_STATUS $(devmem $((b + bo + 0x2c)) 32) BHI_INTVEC $(devmem $((b + bo + 0x20)) 32)"
+	echo "config space:"; hexdump -C $d/config | head -16
+	echo "msi_irqs: $(ls $d/msi_irqs 2>/dev/null | tr '\n' ' ')"
+	grep -iE "mhi|msi|pci" /proc/interrupts
+}
+
+if have_modem; then
+	sleep 5; log "--- MSI / MHI state 5 s into the SBL wait"; mhiregs
+	# Linux asks for M0 before it asserts device wake; iOS sets the wake doorbell (channel 127) during init.
+	# If SBL sits in READY with M0 requested, ring the wake doorbell by hand (64-bit DB: upper, then lower).
+	d=$(grep -l 0x17cb /sys/bus/pci/devices/*/vendor | head -1); d=${d%/vendor}
+	b=$(( $(head -1 $d/resource | cut -d' ' -f1) )); st=$(devmem $((b + 0x48)) 32)
+	if [ $(( (st >> 8) & 0xff )) = 1 ]; then
+		wdb=$(( b + $(devmem $((b + 0x18)) 32) + 8 * 127 ))
+		log "SBL still READY (MHISTATUS $st): asserting device wake (doorbell at $(printf %#x $wdb))"
+		devmem $((wdb + 4)) 32 0; devmem $wdb 32 1
+		sleep 3; log "--- after device wake"; mhiregs
+	fi
+	log "waiting for the Sahara channel (SBL)"
+	for i in $(seq 1 30); do [ -e /dev/wwan0sahara0 ] && break; sleep 1; done
+	snap "before Sahara"; mhiregs
+	if [ -e /dev/wwan0sahara0 ]; then
+		bbload -m /dev/wwan0sahara0 -d $FW -w 20 -s /run/bbload.txt
+		log "bbload rc=$?"
+		for i in $(seq 1 40); do ls /dev/wwan0qmi* >/dev/null 2>&1 && break; sleep 1; done
+		snap "after Sahara"
+	fi
+	ls /dev/wwan0qmi* 2>/dev/null && log "QMI ports up (mission mode)"
+fi
+dmesg > /run/dmesg-modem.txt
+log "modem-check done; /run/modem-check.txt /run/bbload.txt /run/dmesg-modem.txt"

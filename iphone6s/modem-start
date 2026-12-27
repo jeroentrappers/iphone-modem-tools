@@ -1,0 +1,18 @@
+#!/bin/sh
+# Bring the iPhone 6s's Mav13 modem up at boot (linux-on-iphone6-6s re/BASEBAND-6S.md): mission mode (modem-check:
+# Sahara loads the firmware), iOS 15's activation order (bbact activate13 with this phone's ticket), radio online
+# (QMI DMS Set Operating Mode 0; with no SIM it only searches; it places no calls and sends nothing), then gnssd,
+# which runs the GNSS engine while /tmp/gps/want exists (re/GPS.md). The radio goes online before gnssd takes its
+# PDS client: the other order reset the modem. Log: /run/modem-start.log.
+exec >> /run/modem-start.log 2>&1
+echo "modem-start: $(cut -d' ' -f1 /proc/uptime) s"
+modem-check > /dev/null 2>&1
+[ -e /dev/wwan0qmi0 ] || { echo "modem-start: no QMI device (see /run/modem-check.txt)"; exit 0; }
+bbact -d /dev/wwan0qmi0 -t /data/baseband/activation-ticket.der -w 120 -s /run/bbact13.log activate13 > /dev/null 2>&1 ||
+	{ echo "modem-start: activation failed (see /run/bbact13.log)"; exit 0; }
+echo "modem-start: activated at $(cut -d' ' -f1 /proc/uptime) s"
+printf '# DMS Set Operating Mode: online\n02 002e 01010000\n' > /run/modem-online.txt
+bbact -d /dev/wwan0qmi0 -s /run/modem-online.log replay /run/modem-online.txt > /dev/null 2>&1 || echo "modem-start: radio not online"
+sleep 5
+echo "modem-start: gnssd at $(cut -d' ' -f1 /proc/uptime) s"
+exec /usr/bin/gnssd -d /dev/wwan0qmi0
